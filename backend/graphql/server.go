@@ -1,15 +1,19 @@
 package graphql
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Gpay-Remit/gpay-remit/config"
+	"github.com/Gpay-Remit/gpay-remit/middleware"
 	"github.com/Gpay-Remit/gpay-remit/models"
+	"github.com/Gpay-Remit/gpay-remit/services"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
@@ -188,13 +192,32 @@ func (s *Server) QueryHandler() gin.HandlerFunc {
 			return
 		}
 
+		if strings.Contains(query, "mutation") {
+			userIDValue, exists := c.Get("userID")
+			if !exists {
+				middleware.JwtAuthMiddleware(s.db, s.cfg)(c)
+				if c.IsAborted() {
+					return
+				}
+				userIDValue, exists = c.Get("userID")
+			}
+			if !exists {
+				c.JSON(http.StatusUnauthorized, gin.H{"errors": []gin.H{{"message": "Authentication is required for mutations"}}})
+				return
+			}
+			if _, ok := userIDValue.(uint); !ok {
+				c.JSON(http.StatusUnauthorized, gin.H{"errors": []gin.H{{"message": "Invalid authenticated user"}}})
+				return
+			}
+		}
+
 		userIDVal, _ := c.Get("userID")
 		var userID uint
 		if u, ok := userIDVal.(uint); ok {
 			userID = u
 		}
 
-		res, err := s.ExecuteQuery(query, req.Variables, userID)
+		res, err := s.ExecuteQueryContext(c.Request.Context(), query, req.Variables, userID)
 		if err != nil {
 			c.JSON(http.StatusOK, gin.H{
 				"data":   res,
@@ -210,9 +233,14 @@ func (s *Server) QueryHandler() gin.HandlerFunc {
 }
 
 func (s *Server) ExecuteQuery(query string, variables map[string]interface{}, currentUserID uint) (map[string]interface{}, error) {
+	return s.ExecuteQueryContext(context.Background(), query, variables, currentUserID)
+}
+
+func (s *Server) ExecuteQueryContext(ctx context.Context, query string, variables map[string]interface{}, currentUserID uint) (map[string]interface{}, error) {
 	if err := validateQueryCost(query); err != nil {
 		return nil, err
 	}
+	db := s.db.WithContext(ctx)
 	data := make(map[string]interface{})
 
 	// Handle introspection query (__schema)
@@ -222,6 +250,7 @@ func (s *Server) ExecuteQuery(query string, variables map[string]interface{}, cu
 				{"name": "User", "kind": "OBJECT"},
 				{"name": "Contact", "kind": "OBJECT"},
 				{"name": "Payment", "kind": "OBJECT"},
+				{"name": "CreateRemittanceInput", "kind": "INPUT_OBJECT"},
 				{"name": "ExchangeRate", "kind": "OBJECT"},
 				{"name": "Query", "kind": "OBJECT"},
 				{"name": "Mutation", "kind": "OBJECT"},
@@ -236,7 +265,7 @@ func (s *Server) ExecuteQuery(query string, variables map[string]interface{}, cu
 			data["me"] = nil
 		} else {
 			var user models.User
-			if err := s.db.First(&user, currentUserID).Error; err == nil {
+			if err := db.First(&user, currentUserID).Error; err == nil {
 				data["me"] = UserGQL{
 					ID:             fmt.Sprintf("%d", user.ID),
 					Email:          user.Email,
@@ -255,7 +284,7 @@ func (s *Server) ExecuteQuery(query string, variables map[string]interface{}, cu
 	// 2. Query: contacts
 	if strings.Contains(query, "contacts") {
 		var contacts []models.Contact
-		s.db.Where("user_id = ?", currentUserID).Order("created_at DESC").Find(&contacts)
+		db.Where("user_id = ?", currentUserID).Order("created_at DESC").Find(&contacts)
 		resList := make([]ContactGQL, 0, len(contacts))
 		for _, ct := range contacts {
 			resList = append(resList, ContactGQL{
@@ -278,7 +307,7 @@ func (s *Server) ExecuteQuery(query string, variables map[string]interface{}, cu
 		idStr := extractParam(query, "id")
 		idNum, _ := strconv.ParseUint(idStr, 10, 32)
 		var ct models.Contact
-		if err := s.db.Where("id = ? AND user_id = ?", uint(idNum), currentUserID).First(&ct).Error; err == nil {
+		if err := db.Where("id = ? AND user_id = ?", uint(idNum), currentUserID).First(&ct).Error; err == nil {
 			data["contact"] = ContactGQL{
 				ID:                 fmt.Sprintf("%d", ct.ID),
 				UserID:             fmt.Sprintf("%d", ct.UserID),
@@ -298,7 +327,7 @@ func (s *Server) ExecuteQuery(query string, variables map[string]interface{}, cu
 	// 4. Query: payments
 	if strings.Contains(query, "payments") {
 		var payments []models.Payment
-		s.db.Where("sender_id = ? OR recipient_id = ?", currentUserID, currentUserID).Order("created_at DESC").Limit(50).Find(&payments)
+		db.Where("sender_id = ? OR recipient_id = ?", currentUserID, currentUserID).Order("created_at DESC").Limit(50).Find(&payments)
 		resList := make([]PaymentGQL, 0, len(payments))
 		for _, p := range payments {
 			resList = append(resList, PaymentGQL{
@@ -365,7 +394,7 @@ func (s *Server) ExecuteQuery(query string, variables map[string]interface{}, cu
 		if err := contact.Validate(); err != nil {
 			return nil, err
 		}
-		if err := s.db.Create(&contact).Error; err != nil {
+		if err := db.Create(&contact).Error; err != nil {
 			return nil, err
 		}
 		data["createContact"] = ContactGQL{
@@ -385,10 +414,82 @@ func (s *Server) ExecuteQuery(query string, variables map[string]interface{}, cu
 	if strings.Contains(query, "deleteContact") {
 		idStr := extractParam(query, "id")
 		idNum, _ := strconv.ParseUint(idStr, 10, 32)
-		if err := s.db.Where("id = ? AND user_id = ?", uint(idNum), currentUserID).Delete(&models.Contact{}).Error; err == nil {
+		if err := db.Where("id = ? AND user_id = ?", uint(idNum), currentUserID).Delete(&models.Contact{}).Error; err == nil {
 			data["deleteContact"] = true
 		} else {
 			data["deleteContact"] = false
+		}
+	}
+
+	// 8. Mutation: createRemittance
+	if strings.Contains(query, "createRemittance") {
+		if currentUserID == 0 {
+			return nil, fmt.Errorf("authentication is required to create a remittance")
+		}
+		var input CreateRemittanceInput
+		if variables == nil || variables["input"] == nil {
+			return nil, fmt.Errorf("createRemittance requires an input variable")
+		}
+		raw, err := json.Marshal(variables["input"])
+		if err != nil {
+			return nil, fmt.Errorf("invalid createRemittance input: %w", err)
+		}
+		if err := json.Unmarshal(raw, &input); err != nil {
+			return nil, fmt.Errorf("invalid createRemittance input: %w", err)
+		}
+		recipientID, err := strconv.ParseUint(input.RecipientID, 10, 32)
+		if err != nil || recipientID == 0 {
+			return nil, fmt.Errorf("recipientId must be a positive integer")
+		}
+		currency := strings.ToUpper(strings.TrimSpace(input.Currency))
+		if input.RecipientAccount == "" || input.Amount <= 0 || math.IsNaN(input.Amount) || math.IsInf(input.Amount, 0) || currency == "" {
+			return nil, fmt.Errorf("recipientAccount, positive amount, and currency are required")
+		}
+		amountScale := 100.0
+		if currency == "XLM" {
+			amountScale = 10_000_000
+		}
+		amountMinorUnits := math.Round(input.Amount * amountScale)
+		if math.IsInf(amountMinorUnits, 0) || amountMinorUnits >= float64(math.MaxInt64) {
+			return nil, fmt.Errorf("amount exceeds the supported maximum")
+		}
+
+		var sender models.User
+		if err := db.First(&sender, currentUserID).Error; err != nil {
+			return nil, fmt.Errorf("authenticated sender not found: %w", err)
+		}
+		if !sender.IsActive || sender.StellarAddress == "" {
+			return nil, fmt.Errorf("authenticated sender account is unavailable")
+		}
+		var payment *models.Payment
+		err = db.Transaction(func(tx *gorm.DB) error {
+			var createErr error
+			payment, _, createErr = services.CreateRemittanceInTx(tx, services.NewFeeService(s.cfg), services.RemittanceCreateParams{
+				SenderID:         currentUserID,
+				SenderAccount:    sender.StellarAddress,
+				RecipientID:      uint(recipientID),
+				RecipientAccount: strings.TrimSpace(input.RecipientAccount),
+				Amount:           int64(amountMinorUnits),
+				AssetCode:        currency,
+				TargetCurrency:   strings.ToUpper(strings.TrimSpace(input.TargetCurrency)),
+				Notes:            input.Notes,
+			})
+			return createErr
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to create remittance: %w", err)
+		}
+		data["createRemittance"] = PaymentGQL{
+			ID:               fmt.Sprintf("%d", payment.ID),
+			SenderID:         fmt.Sprintf("%d", payment.SenderID),
+			SenderAccount:    payment.SenderAccount,
+			RecipientID:      fmt.Sprintf("%d", payment.RecipientID),
+			RecipientAccount: payment.RecipientAccount,
+			Amount:           payment.Amount,
+			Currency:         payment.Currency,
+			Status:           payment.Status,
+			Fee:              payment.Fee,
+			CreatedAt:        payment.CreatedAt.Format(time.RFC3339),
 		}
 	}
 

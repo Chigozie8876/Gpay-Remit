@@ -1,6 +1,7 @@
 package services
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -121,11 +122,17 @@ func newExchangeRateService(baseURL string, cache utils.Cache, ttl time.Duration
 //  3. stale rate (Redis or in-process, at most staleRateRetention old), if the
 //     oracle call failed or the breaker is open
 func (s *ExchangeRateService) GetRate(from, to string) (*ExchangeRate, error) {
+	return s.GetRateContext(context.Background(), from, to)
+}
+
+// GetRateContext performs a rate lookup using the caller's context so cache
+// and oracle spans remain children of the incoming request span.
+func (s *ExchangeRateService) GetRateContext(ctx context.Context, from, to string) (*ExchangeRate, error) {
 	from = strings.ToUpper(from)
 	to = strings.ToUpper(to)
 	key := rateCacheKey(from, to)
 
-	if rate, ok := s.readFresh(key); ok {
+	if rate, ok := s.readFresh(ctx, key); ok {
 		return s.served(rate, RateSourceCache, from, to), nil
 	}
 
@@ -133,15 +140,15 @@ func (s *ExchangeRateService) GetRate(from, to string) (*ExchangeRate, error) {
 	defer s.fetchMu.Unlock()
 
 	// Another request may have filled the cache while we waited for the lock.
-	if rate, ok := s.readFresh(key); ok {
+	if rate, ok := s.readFresh(ctx, key); ok {
 		return s.served(rate, RateSourceCache, from, to), nil
 	}
 
 	if !s.breaker.allow(s.now()) {
-		return s.serveStale(from, to, errors.New("exchange rate oracle circuit open"))
+		return s.serveStale(ctx, from, to, errors.New("exchange rate oracle circuit open"))
 	}
 
-	rate, err := s.fetchFromOracle(from, to)
+	rate, err := s.fetchFromOracle(ctx, from, to)
 	if err != nil {
 		if errors.Is(err, ErrRateNotFound) {
 			logger.Log.WithField("from", from).WithField("to", to).WithError(err).Warn("Exchange rate pair not available from oracle")
@@ -151,20 +158,24 @@ func (s *ExchangeRateService) GetRate(from, to string) (*ExchangeRate, error) {
 		logger.Log.WithField("from", from).WithField("to", to).WithError(err).
 			WithField("consecutive_failures", s.breaker.consecutiveFailures).
 			Warn("Exchange rate oracle call failed")
-		return s.serveStale(from, to, err)
+		return s.serveStale(ctx, from, to, err)
 	}
 
 	s.breaker.recordSuccess()
-	s.store(key, from, to, rate)
+	s.store(ctx, key, from, to, rate)
 	return s.served(rate, RateSourceOracle, from, to), nil
 }
 
 // fetchFromOracle performs one HTTP call to the oracle. Failures that mean
 // "the oracle is unhealthy" are returned as plain errors; a missing pair is
 // wrapped in ErrRateNotFound.
-func (s *ExchangeRateService) fetchFromOracle(from, to string) (ExchangeRate, error) {
+func (s *ExchangeRateService) fetchFromOracle(ctx context.Context, from, to string) (ExchangeRate, error) {
 	url := fmt.Sprintf("%s/%s", strings.TrimRight(s.baseURL, "/"), from)
-	resp, err := s.httpClient.Get(url)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return ExchangeRate{}, fmt.Errorf("create exchange rate request: %w", err)
+	}
+	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return ExchangeRate{}, fmt.Errorf("failed to reach exchange rate provider: %w", err)
 	}
@@ -200,7 +211,7 @@ func (s *ExchangeRateService) fetchFromOracle(from, to string) (ExchangeRate, er
 
 // serveStale returns the most recent usable stale rate for the pair, or an
 // error if none exists or the newest one is past staleRateRetention.
-func (s *ExchangeRateService) serveStale(from, to string, cause error) (*ExchangeRate, error) {
+func (s *ExchangeRateService) serveStale(ctx context.Context, from, to string, cause error) (*ExchangeRate, error) {
 	key := rateCacheKey(from, to)
 	now := s.now()
 
@@ -213,7 +224,7 @@ func (s *ExchangeRateService) serveStale(from, to string, cause error) (*Exchang
 	}
 
 	var fromRedis ExchangeRate
-	if found, err := s.cache.Get(staleCacheKey(from, to), &fromRedis); err == nil && found {
+	if found, err := s.cacheGet(ctx, staleCacheKey(from, to), &fromRedis); err == nil && found {
 		consider(fromRedis)
 	}
 
@@ -237,20 +248,34 @@ func (s *ExchangeRateService) serveStale(from, to string, cause error) (*Exchang
 }
 
 // readFresh returns the cached rate for key, if one exists.
-func (s *ExchangeRateService) readFresh(key string) (ExchangeRate, bool) {
+func (s *ExchangeRateService) readFresh(ctx context.Context, key string) (ExchangeRate, bool) {
 	var rate ExchangeRate
-	found, err := s.cache.Get(key, &rate)
+	found, err := s.cacheGet(ctx, key, &rate)
 	if err != nil || !found {
 		return ExchangeRate{}, false
 	}
 	return rate, true
 }
 
+func (s *ExchangeRateService) cacheGet(ctx context.Context, key string, dest interface{}) (bool, error) {
+	if cache, ok := s.cache.(utils.ContextCache); ok {
+		return cache.GetContext(ctx, key, dest)
+	}
+	return s.cache.Get(key, dest)
+}
+
+func (s *ExchangeRateService) cacheSet(ctx context.Context, key string, value interface{}, ttl time.Duration) error {
+	if cache, ok := s.cache.(utils.ContextCache); ok {
+		return cache.SetContext(ctx, key, value, ttl)
+	}
+	return s.cache.Set(key, value, ttl)
+}
+
 // store writes a freshly fetched rate to the fresh cache, the stale cache and
 // the in-process last-known-good map.
-func (s *ExchangeRateService) store(key, from, to string, rate ExchangeRate) {
-	_ = s.cache.Set(key, rate, s.cacheTTL)
-	_ = s.cache.Set(staleCacheKey(from, to), rate, staleRateRetention)
+func (s *ExchangeRateService) store(ctx context.Context, key, from, to string, rate ExchangeRate) {
+	_ = s.cacheSet(ctx, key, rate, s.cacheTTL)
+	_ = s.cacheSet(ctx, staleCacheKey(from, to), rate, staleRateRetention)
 
 	s.lastGoodMu.Lock()
 	s.lastGood[key] = rate

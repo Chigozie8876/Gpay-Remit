@@ -130,10 +130,13 @@ func (rl *RateLimiter) GetLimit(key string) *UserLimit {
 
 // IncrementAndCheck increments the counter and checks if limit is exceeded
 func (rl *RateLimiter) IncrementAndCheck(key string, maxRequests int, window time.Duration) (allowed bool, remaining int, resetAt time.Time) {
+	return rl.IncrementAndCheckContext(context.Background(), key, maxRequests, window)
+}
+
+func (rl *RateLimiter) IncrementAndCheckContext(ctx context.Context, key string, maxRequests int, window time.Duration) (allowed bool, remaining int, resetAt time.Time) {
 	backend := os.Getenv("RATE_LIMIT_BACKEND")
 	if backend != "memory" && utils.RedisClient != nil {
 		redisKey := fmt.Sprintf("rate_limit:%s", key)
-		ctx := context.Background()
 		count, err := utils.RedisClient.Incr(ctx, redisKey).Result()
 		if err == nil {
 			if count == 1 {
@@ -247,7 +250,7 @@ func RateLimitMiddleware(cfg *config.Config) gin.HandlerFunc {
 		}
 
 		// Check and increment
-		allowed, remaining, resetAt := limiter.IncrementAndCheck(limitKey, maxRequests, time.Minute)
+		allowed, remaining, resetAt := limiter.IncrementAndCheckContext(c.Request.Context(), limitKey, maxRequests, time.Minute)
 
 		// Set rate limit headers
 		c.Header("X-RateLimit-Limit", strconv.Itoa(maxRequests))

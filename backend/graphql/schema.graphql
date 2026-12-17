@@ -56,6 +56,15 @@ input CreatePaymentInput {
     currency: String!
 }
 
+input CreateRemittanceInput {
+    recipientId: ID!
+    recipientAccount: String!
+    amount: Float!
+    currency: String!
+    targetCurrency: String
+    notes: String
+}
+
 type Query {
     me: User
     contacts: [Contact!]!
@@ -69,4 +78,5 @@ type Mutation {
     createContact(input: CreateContactInput!): Contact!
     deleteContact(id: ID!): Boolean!
     createPayment(input: CreatePaymentInput!): Payment!
+    createRemittance(input: CreateRemittanceInput!): Payment!
 }

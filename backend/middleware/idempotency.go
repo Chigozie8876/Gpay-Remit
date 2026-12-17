@@ -52,6 +52,7 @@ func IdempotencyMiddleware(db *gorm.DB, config ...IdempotencyConfig) gin.Handler
 			c.Next()
 			return
 		}
+		requestDB := db.WithContext(c.Request.Context())
 
 		// Get idempotency key from header
 		idempotencyKey := c.GetHeader("Idempotency-Key")
@@ -82,25 +83,25 @@ func IdempotencyMiddleware(db *gorm.DB, config ...IdempotencyConfig) gin.Handler
 		// 1. Check Redis cache first for fast-path retrieval
 		cacheKey := fmt.Sprintf("idempotency:record:%s", idempotencyKey)
 		var cachedRecord models.IdempotencyRecord
-		found, _ := utils.GetCached(cacheKey, &cachedRecord)
+		found, _ := utils.GetCachedContext(c.Request.Context(), cacheKey, &cachedRecord)
 		if found && cachedRecord.IdempotencyKey != "" {
-			respondFromExistingRecord(c, idempotencyKey, &cachedRecord, requestHash, db)
+			respondFromExistingRecord(c, idempotencyKey, &cachedRecord, requestHash, requestDB)
 			return
 		}
 
 		// Stampede guard using Redis SET NX if available
 		if utils.RedisClient != nil {
 			stampedeKey := fmt.Sprintf("idempotency:stampede:%s", idempotencyKey)
-			_ = utils.RedisClient.SetNX(context.Background(), stampedeKey, "1", 30*time.Second).Err()
+			_ = utils.RedisClient.SetNX(c.Request.Context(), stampedeKey, "1", 30*time.Second).Err()
 		}
 
 		// Fall back to database on cache miss
 		var existingRecord models.IdempotencyRecord
-		result := db.Where("idempotency_key = ?", idempotencyKey).First(&existingRecord)
+		result := requestDB.Where("idempotency_key = ?", idempotencyKey).First(&existingRecord)
 
 		if result.Error == nil {
-			_ = utils.SetCached(cacheKey, existingRecord, cfg.TTL)
-			respondFromExistingRecord(c, idempotencyKey, &existingRecord, requestHash, db)
+			_ = utils.SetCachedContext(c.Request.Context(), cacheKey, existingRecord, cfg.TTL)
+			respondFromExistingRecord(c, idempotencyKey, &existingRecord, requestHash, requestDB)
 			return
 		}
 
@@ -115,7 +116,7 @@ func IdempotencyMiddleware(db *gorm.DB, config ...IdempotencyConfig) gin.Handler
 			ExpiresAt:      time.Now().Add(cfg.TTL),
 		}
 
-		if err := db.Create(&record).Error; err != nil {
+		if err := requestDB.Create(&record).Error; err != nil {
 			// #195: the initial SELECT above found nothing, but another
 			// concurrent request with the same key may have inserted its
 			// own row in between that SELECT and this INSERT — the
@@ -128,8 +129,8 @@ func IdempotencyMiddleware(db *gorm.DB, config ...IdempotencyConfig) gin.Handler
 			// would get, rather than surfaced as a bare 500 to the client.
 			if isUniqueConstraintViolation(err) {
 				var raceWinnerRecord models.IdempotencyRecord
-				if fetchErr := db.Where("idempotency_key = ?", idempotencyKey).First(&raceWinnerRecord).Error; fetchErr == nil {
-					respondFromExistingRecord(c, idempotencyKey, &raceWinnerRecord, requestHash, db)
+				if fetchErr := requestDB.Where("idempotency_key = ?", idempotencyKey).First(&raceWinnerRecord).Error; fetchErr == nil {
+					respondFromExistingRecord(c, idempotencyKey, &raceWinnerRecord, requestHash, requestDB)
 					return
 				}
 			}
@@ -154,7 +155,7 @@ func IdempotencyMiddleware(db *gorm.DB, config ...IdempotencyConfig) gin.Handler
 		c.Next()
 
 		// After handler completes, update the record
-		updateIdempotencyRecord(c, idempotencyKey, db)
+		updateIdempotencyRecord(c, idempotencyKey, requestDB)
 	}
 }
 
@@ -336,7 +337,7 @@ func updateIdempotencyRecord(c *gin.Context, key string, db *gorm.DB) {
 
 	// Write the response to Redis with TTL
 	cacheKey := fmt.Sprintf("idempotency:record:%s", key)
-	_ = utils.SetCached(cacheKey, record, 24*time.Hour)
+	_ = utils.SetCachedContext(c.Request.Context(), cacheKey, record, 24*time.Hour)
 
 	// Update in-memory cache
 	if val, ok := idempotencyCache.Load(key); ok {

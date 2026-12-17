@@ -138,6 +138,68 @@ func TestGraphQL_ContactMutationAndQuery(t *testing.T) {
 	assert.Contains(t, w2.Body.String(), "Bob")
 }
 
+func TestGraphQL_CreateRemittanceRequiresAuthentication(t *testing.T) {
+	server, _, db := setupTestGraphQLServer()
+	router := gin.New()
+	router.POST("/graphql", server.QueryHandler())
+	body, _ := json.Marshal(RequestBody{
+		Query: `mutation Create($input: CreateRemittanceInput!) { createRemittance(input: $input) { id } }`,
+		Variables: map[string]interface{}{
+			"input": map[string]interface{}{
+				"recipientId":      "2",
+				"recipientAccount": "GBZC6YRFWINCGYH6FFIK3VY4KF3WZJQR7CD3S5Y4GVNIKU5RM3JY7YEX",
+				"amount":           10.00,
+				"currency":         "USD",
+			},
+		},
+	})
+	w := httptest.NewRecorder()
+	req, _ := http.NewRequest(http.MethodPost, "/graphql", bytes.NewBuffer(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+	var count int64
+	require.NoError(t, db.Model(&models.Payment{}).Count(&count).Error)
+	assert.Zero(t, count)
+}
+
+func TestGraphQL_CreateRemittanceCreatesPendingPaymentForAuthenticatedUser(t *testing.T) {
+	_, router, db := setupTestGraphQLServer()
+	sender := models.User{
+		Email:          "sender@example.com",
+		Name:           "Sender",
+		StellarAddress: "GBZC6YRFWINCGYH6FFIK3VY4KF3WZJQR7CD3S5Y4GVNIKU5RM3JY7YEX",
+		Role:           "user",
+		IsActive:       true,
+	}
+	require.NoError(t, db.Create(&sender).Error)
+
+	body, _ := json.Marshal(RequestBody{
+		Query: `mutation Create($input: CreateRemittanceInput!) { createRemittance(input: $input) { id status fee } }`,
+		Variables: map[string]interface{}{
+			"input": map[string]interface{}{
+				"recipientId":      "2",
+				"recipientAccount": "GBZC6YRFWINCGYH6FFIK3VY4KF3WZJQR7CD3S5Y4GVNIKU5RM3JY7YEX",
+				"amount":           10.00,
+				"currency":         "USD",
+			},
+		},
+	})
+	w := httptest.NewRecorder()
+	req, _ := http.NewRequest(http.MethodPost, "/graphql", bytes.NewBuffer(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), `"status":"pending"`)
+	var payment models.Payment
+	require.NoError(t, db.First(&payment).Error)
+	assert.Equal(t, sender.ID, payment.SenderID)
+	assert.Equal(t, uint(2), payment.RecipientID)
+	assert.Equal(t, int64(1000), payment.Amount)
+}
+
 func TestGraphQL_ExchangeRateQuery(t *testing.T) {
 	_, router, _ := setupTestGraphQLServer()
 

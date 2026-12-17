@@ -61,13 +61,18 @@ func InitRedis(addr string, password string, db int) error {
 // GetCached retrieves a value from the cache and unmarshals it into dest
 // Returns cache miss (false, nil) when Redis is unavailable for graceful degradation (#202)
 func GetCached(key string, dest interface{}) (bool, error) {
+	return GetCachedContext(ctx, key, dest)
+}
+
+// GetCachedContext retrieves a cached value while preserving request tracing.
+func GetCachedContext(requestContext context.Context, key string, dest interface{}) (bool, error) {
 	if RedisClient == nil {
 		metrics.CacheOperationsTotal.WithLabelValues("get", "unavailable").Inc()
 		// Redis unavailable - return cache miss to fall back to source of truth
 		return false, nil
 	}
 
-	val, err := RedisClient.Get(ctx, key).Result()
+	val, err := RedisClient.Get(requestContext, key).Result()
 	if err == redis.Nil {
 		metrics.CacheOperationsTotal.WithLabelValues("get", "miss").Inc()
 		return false, nil
@@ -91,6 +96,11 @@ func GetCached(key string, dest interface{}) (bool, error) {
 // SetCached stores a value in the cache with a TTL
 // Silently continues when Redis is unavailable for graceful degradation (#202)
 func SetCached(key string, value interface{}, ttl time.Duration) error {
+	return SetCachedContext(ctx, key, value, ttl)
+}
+
+// SetCachedContext stores a value while preserving request tracing.
+func SetCachedContext(requestContext context.Context, key string, value interface{}, ttl time.Duration) error {
 	if RedisClient == nil {
 		metrics.CacheOperationsTotal.WithLabelValues("set", "unavailable").Inc()
 		// Redis unavailable - log at debug level and continue
@@ -107,7 +117,7 @@ func SetCached(key string, value interface{}, ttl time.Duration) error {
 		return err
 	}
 
-	err = RedisClient.Set(ctx, key, data, ttl).Err()
+	err = RedisClient.Set(requestContext, key, data, ttl).Err()
 	if err != nil {
 		metrics.CacheOperationsTotal.WithLabelValues("set", "error").Inc()
 		// Redis error - log at debug level and continue (don't propagate error)
@@ -220,6 +230,12 @@ type Cache interface {
 	Set(key string, value interface{}, ttl time.Duration) error
 }
 
+// ContextCache allows callers to propagate request contexts to Redis.
+type ContextCache interface {
+	GetContext(ctx context.Context, key string, dest interface{}) (bool, error)
+	SetContext(ctx context.Context, key string, value interface{}, ttl time.Duration) error
+}
+
 // RedisCache adapts the package-level helpers above to the Cache interface.
 // It degrades to cache misses / no-ops when Redis is unavailable.
 type RedisCache struct{}
@@ -232,4 +248,14 @@ func (RedisCache) Get(key string, dest interface{}) (bool, error) {
 // Set implements Cache.
 func (RedisCache) Set(key string, value interface{}, ttl time.Duration) error {
 	return SetCached(key, value, ttl)
+}
+
+// GetContext implements ContextCache.
+func (RedisCache) GetContext(ctx context.Context, key string, dest interface{}) (bool, error) {
+	return GetCachedContext(ctx, key, dest)
+}
+
+// SetContext implements ContextCache.
+func (RedisCache) SetContext(ctx context.Context, key string, value interface{}, ttl time.Duration) error {
+	return SetCachedContext(ctx, key, value, ttl)
 }

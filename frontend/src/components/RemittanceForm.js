@@ -1,6 +1,6 @@
 // #110 form validation  #116 accessibility  #117 input sanitization  #118 conversion preview
 import React, { useState, useEffect, useCallback } from "react";
-import { sendRemittance, getExchangeRate } from "../services/api";
+import { sendRemittance, simulateRemittance, getExchangeRate } from "../services/api";
 import {
   validateRemittanceForm,
   validateStellarAddress,
@@ -30,11 +30,31 @@ function FieldError({ id, message }) {
   );
 }
 
+function toRemittanceRequest(data) {
+  const scale = data.currency === "XLM" ? 10_000_000 : 100;
+  return {
+    sender_id: Number(data.sender_id),
+    recipient_id: Number(data.recipient_id),
+    recipient_account: data.recipient_account,
+    amount: Math.round(Number(data.amount) * scale),
+    currency: data.currency,
+    target_currency: data.target_currency,
+    notes: data.notes,
+  };
+}
+
+function formatMinorAmount(amount, currency) {
+  const scale = currency === "XLM" ? 10_000_000 : 100;
+  const decimals = currency === "XLM" ? 7 : 2;
+  return `${(Number(amount) / scale).toFixed(decimals)} ${currency}`;
+}
+
 function RemittanceForm() {
   const [formData, setFormData] = useState(INITIAL);
   const [fieldErrors, setFieldErrors] = useState({});
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
+  const [quote, setQuote] = useState(null);
   const [submitError, setSubmitError] = useState(null);
   const [stepUpModal, setStepUpModal] = useState({ open: false, threshold: null, pendingData: null });
   const [isOnline, setIsOnline] = useState(
@@ -83,6 +103,40 @@ function RemittanceForm() {
     const safe = name === "notes" ? sanitizeInput(value) : name === "recipient_account" ? value.trim() : value;
     setFormData((prev) => ({ ...prev, [name]: safe }));
     if (fieldErrors[name]) setFieldErrors((prev) => ({ ...prev, [name]: undefined }));
+    setQuote(null);
+  };
+
+  const requestPreview = async (data) => {
+    const errors = validateRemittanceForm(data);
+    if (Object.keys(errors).length > 0) {
+      setFieldErrors(errors);
+      document.getElementById(Object.keys(errors)[0])?.focus();
+      return;
+    }
+
+    if (!navigator.onLine) {
+      setSubmitError({
+        type: "network",
+        message: "Connection lost. Please check your internet connection and try again.",
+      });
+      return;
+    }
+
+    setLoading(true);
+    setSubmitError(null);
+    setResult(null);
+    setQuote(null);
+    try {
+      const response = await simulateRemittance(toRemittanceRequest(data));
+      setQuote({ formData: { ...data }, preview: response.data });
+    } catch (err) {
+      setSubmitError({
+        type: !navigator.onLine || err?.code === "ERR_NETWORK" ? "network" : "general",
+        message: err?.message || "Failed to prepare remittance preview.",
+      });
+    } finally {
+      setLoading(false);
+    }
   };
 
   const executeSubmit = async (dataToSubmit, extraConfig = {}) => {
@@ -106,10 +160,11 @@ function RemittanceForm() {
     setResult(null);
 
     try {
-      const response = await sendRemittance(dataToSubmit, extraConfig);
+      const response = await sendRemittance(toRemittanceRequest(dataToSubmit), extraConfig);
       setResult(response.data);
       setFormData(INITIAL);
       setFieldErrors({});
+      setQuote(null);
     } catch (err) {
       if (err?.code === "STEP_UP_2FA_REQUIRED" || err?.requires_2fa) {
         if (err?.code === "STEP_UP_2FA_REQUIRED") {
@@ -147,11 +202,15 @@ function RemittanceForm() {
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    executeSubmit(formData);
+    requestPreview(formData);
   };
 
   const handleRetry = () => {
-    executeSubmit(formData);
+    if (quote) {
+      executeSubmit(quote.formData);
+    } else {
+      requestPreview(formData);
+    }
   };
 
   return (
@@ -319,9 +378,42 @@ function RemittanceForm() {
         </div>
 
         <button type="submit" disabled={loading} aria-busy={loading}>
-          {loading ? <LoadingSpinner label="Sending…" size={18} /> : "Send Remittance"}
+          {loading ? <LoadingSpinner label="Preparing preview…" size={18} /> : "Preview Remittance"}
         </button>
       </form>
+
+      {quote && (
+        <section className="remittance-confirmation" aria-labelledby="remittance-confirmation-heading">
+          <h3 id="remittance-confirmation-heading">Confirm remittance</h3>
+          <p>Transfer amount: {formatMinorAmount(quote.preview.amount, quote.preview.currency)}</p>
+          <p>Platform fee: {formatMinorAmount(quote.preview.fee_breakdown.platform_fee, quote.preview.currency)}</p>
+          <p>Foreign exchange fee: {formatMinorAmount(quote.preview.fee_breakdown.forex_fee, quote.preview.currency)}</p>
+          <p>Compliance fee: {formatMinorAmount(quote.preview.fee_breakdown.compliance_fee, quote.preview.currency)}</p>
+          <p>Network fee: {formatMinorAmount(quote.preview.fee_breakdown.network_fee, quote.preview.currency)}</p>
+          <p>Total cost: {formatMinorAmount(quote.preview.total_cost, quote.preview.currency)}</p>
+          <p>
+            Exchange rate: 1 {quote.preview.currency} = {quote.preview.exchange_rate}{" "}
+            {quote.preview.target_currency}
+          </p>
+          <p>
+            Recipient receives:{" "}
+            {formatMinorAmount(quote.preview.converted_amount, quote.preview.target_currency)}
+          </p>
+          <p>Estimated settlement: {quote.preview.estimated_settlement_time}</p>
+          <p>Escrow: {quote.preview.escrow_status.replace(/_/g, " ")}</p>
+          <button
+            type="button"
+            onClick={() => executeSubmit(quote.formData)}
+            disabled={loading}
+            aria-busy={loading}
+          >
+            {loading ? <LoadingSpinner label="Sending…" size={18} /> : "Confirm and Send"}
+          </button>
+          <button type="button" onClick={() => setQuote(null)} disabled={loading}>
+            Edit remittance
+          </button>
+        </section>
+      )}
 
       {result && (
         <div role="status" className="success" aria-live="polite">

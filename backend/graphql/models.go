@@ -59,6 +59,15 @@ type CreatePaymentInput struct {
 	Currency         string  `json:"currency"`
 }
 
+type CreateRemittanceInput struct {
+	RecipientID      string `json:"recipientId"`
+	RecipientAccount string `json:"recipientAccount"`
+	Amount           float64 `json:"amount"`
+	Currency         string `json:"currency"`
+	TargetCurrency   string `json:"targetCurrency,omitempty"`
+	Notes            string `json:"notes,omitempty"`
+}
+
 type RequestBody struct {
 	Query         string                 `json:"query"`
 	OperationName string                 `json:"operationName,omitempty"`

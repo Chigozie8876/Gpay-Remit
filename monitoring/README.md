@@ -190,3 +190,13 @@ To run Grafana locally with Prometheus:
 docker compose up -d grafana
 ```
 The dashboard is automatically provisioned and accessible at `http://localhost:3200` (or `:3000`).
+
+## Distributed Tracing and Error Reporting
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` to the OTLP/HTTP endpoint exposed by Jaeger
+or Tempo (for example `http://tempo:4318`) to export API, database, Redis, and
+Stellar spans. Leave it empty to disable trace export. Configure
+`SENTRY_DSN` to enable backend exception and panic reporting; request bodies,
+cookies, authorization headers, API keys, and URL query strings are excluded
+from Sentry events. Keep both values in the deployment secret/configuration
+store rather than committing production values.

@@ -21,6 +21,7 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 
 	"github.com/Gpay-Remit/gpay-remit/logger"
+	"github.com/Gpay-Remit/gpay-remit/tracing"
 	"github.com/Gpay-Remit/gpay-remit/secrets"
 )
 
@@ -179,6 +180,8 @@ type Config struct {
 	RedisAddr     string
 	RedisPassword string
 	RedisDB       int
+	SentryDSN     string
+	OTLPEndpoint  string
 
 	// Exchange rate oracle/pricing provider
 	ExchangeRateAPIURL string
@@ -372,6 +375,8 @@ func LoadConfig() (*Config, error) {
 		RedisAddr:     getEnvOrDefault("REDIS_ADDR", "localhost:6379"),
 		RedisPassword: os.Getenv("REDIS_PASSWORD"),
 		RedisDB:       getEnvAsInt("REDIS_DB", 0),
+		SentryDSN:     strings.TrimSpace(os.Getenv("SENTRY_DSN")),
+		OTLPEndpoint:  strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")),
 
 		ExchangeRateAPIURL:   getEnvOrDefault("EXCHANGE_RATE_API_URL", "https://open.er-api.com/v6/latest"),
 		ExchangeRateCacheTTL: getEnvAsDuration("EXCHANGE_RATE_CACHE_TTL", 60*time.Second),
@@ -644,6 +649,9 @@ func InitDB(cfg *Config) (*gorm.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to database: %w", err)
 	}
+	if err := tracing.InstallGORM(db); err != nil {
+		return nil, fmt.Errorf("failed to configure database tracing: %w", err)
+	}
 
 	sqlDB, err := db.DB()
 	if err != nil {
@@ -669,6 +677,9 @@ func InitReadDB(cfg *Config) (*gorm.DB, error) {
 	db, err := gorm.Open(postgres.Open(cfg.ReadReplicaURL), &gorm.Config{Logger: newGormLogger(cfg.Environment)})
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to read replica: %w", err)
+	}
+	if err := tracing.InstallGORM(db); err != nil {
+		return nil, fmt.Errorf("failed to configure read replica tracing: %w", err)
 	}
 	sqlDB, err := db.DB()
 	if err != nil {

@@ -9,7 +9,13 @@ import (
 	"github.com/stellar/go/clients/horizonclient"
 	"github.com/stellar/go/keypair"
 	"github.com/stellar/go/txnbuild"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+const stellarInstrumentationName = "github.com/Gpay-Remit/gpay-remit"
 
 type ctxKey string
 
@@ -76,9 +82,29 @@ func logWithContext(ctx context.Context, operation string) *logrus.Entry {
 	return logrus.WithFields(requestContextFields(ctx)).WithField("stellar_operation", operation)
 }
 
+func startStellarSpan(ctx context.Context, operation string) (context.Context, trace.Span) {
+	ctx, span := otel.Tracer(stellarInstrumentationName).Start(
+		ctx,
+		"stellar."+operation,
+		trace.WithSpanKind(trace.SpanKindClient),
+	)
+	span.SetAttributes(attribute.String("rpc.system", "stellar"), attribute.String("stellar.operation", operation))
+	return ctx, span
+}
+
+func finishStellarSpan(span trace.Span, err error) {
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "Stellar operation failed")
+	}
+	span.End()
+}
+
 // SignTx signs a transaction envelope XDR with the provided secret key.
 // It returns the signed XDR string. If signing fails, it returns the original XDR and an error.
-func SignTx(ctx context.Context, envelopeXDR string, secretKey string, networkPassphrase string) (string, error) {
+func SignTx(ctx context.Context, envelopeXDR string, secretKey string, networkPassphrase string) (signedXDR string, returnErr error) {
+	ctx, span := startStellarSpan(ctx, "sign_transaction")
+	defer func() { finishStellarSpan(span, returnErr) }()
 	fields := requestContextFields(ctx)
 	maskedKey := "REDACTED"
 	if len(secretKey) > 8 {
@@ -112,7 +138,7 @@ func SignTx(ctx context.Context, envelopeXDR string, secretKey string, networkPa
 		return envelopeXDR, fmt.Errorf("failed to sign transaction: %w", err)
 	}
 
-	signedXDR, err := signedTx.Base64()
+	signedXDR, err = signedTx.Base64()
 	if err != nil {
 		logrus.WithFields(fields).WithError(err).Error("Failed to encode signed transaction")
 		return envelopeXDR, fmt.Errorf("failed to encode signed transaction: %w", err)
@@ -128,7 +154,9 @@ func (s *StellarClient) SignTx(ctx context.Context, envelopeXDR string, secretKe
 }
 
 // BuildPaymentTx creates an unsigned payment transaction.
-func (s *StellarClient) BuildPaymentTx(ctx context.Context, sourceAccount txnbuild.Account, destination string, assetCode string, issuer string, amount string) (*txnbuild.Transaction, error) {
+func (s *StellarClient) BuildPaymentTx(ctx context.Context, sourceAccount txnbuild.Account, destination string, assetCode string, issuer string, amount string) (paymentTx *txnbuild.Transaction, returnErr error) {
+	ctx, span := startStellarSpan(ctx, "build_payment_transaction")
+	defer func() { finishStellarSpan(span, returnErr) }()
 	logWithContext(ctx, "build_payment_tx").Info("Building payment transaction")
 
 	var asset txnbuild.Asset
@@ -161,7 +189,10 @@ func (s *StellarClient) BuildPaymentTx(ctx context.Context, sourceAccount txnbui
 }
 
 // SubmitPayment builds, signs, and submits a payment transaction in one go.
-func (s *StellarClient) SubmitPayment(ctx context.Context, sourceSecret string, destination string, assetCode string, issuer string, amount string) (string, error) {
+func (s *StellarClient) SubmitPayment(ctx context.Context, sourceSecret string, destination string, assetCode string, issuer string, amount string) (txHash string, returnErr error) {
+	ctx, span := startStellarSpan(ctx, "submit_payment")
+	span.SetAttributes(attribute.String("server.address", s.client.HorizonURL))
+	defer func() { finishStellarSpan(span, returnErr) }()
 	logWithContext(ctx, "submit_payment").Info("Starting submit payment flow")
 
 	sourceKP, err := keypair.ParseFull(sourceSecret)
@@ -216,7 +247,10 @@ func (s *StellarClient) SubmitPayment(ctx context.Context, sourceSecret string, 
 	return txResp.Hash, nil
 }
 
-func (s *StellarClient) ValidateAccount(ctx context.Context, accountID string) error {
+func (s *StellarClient) ValidateAccount(ctx context.Context, accountID string) (returnErr error) {
+	ctx, span := startStellarSpan(ctx, "validate_account")
+	span.SetAttributes(attribute.String("server.address", s.client.HorizonURL))
+	defer func() { finishStellarSpan(span, returnErr) }()
 	logWithContext(ctx, "validate_account").WithField("account_id", accountID).Info("Validating Stellar account")
 	_, err := s.client.AccountDetail(horizonclient.AccountRequest{AccountID: accountID})
 	if err != nil {
@@ -226,7 +260,10 @@ func (s *StellarClient) ValidateAccount(ctx context.Context, accountID string) e
 	return nil
 }
 
-func (s *StellarClient) BuildEscrowTx(ctx context.Context, sender string, recipient string, assetCode string, issuer string, amount string) (string, error) {
+func (s *StellarClient) BuildEscrowTx(ctx context.Context, sender string, recipient string, assetCode string, issuer string, amount string) (envelope string, returnErr error) {
+	ctx, span := startStellarSpan(ctx, "build_escrow_transaction")
+	span.SetAttributes(attribute.String("server.address", s.client.HorizonURL))
+	defer func() { finishStellarSpan(span, returnErr) }()
 	logWithContext(ctx, "build_escrow_tx").WithFields(logrus.Fields{
 		"sender":     sender,
 		"recipient":  recipient,
@@ -281,7 +318,10 @@ func (s *StellarClient) BuildEscrowTx(ctx context.Context, sender string, recipi
 	return xdr, nil
 }
 
-func (s *StellarClient) GetAccountBalances(ctx context.Context, accountID string) ([]AccountBalance, error) {
+func (s *StellarClient) GetAccountBalances(ctx context.Context, accountID string) (balances []AccountBalance, returnErr error) {
+	ctx, span := startStellarSpan(ctx, "get_account_balances")
+	span.SetAttributes(attribute.String("server.address", s.client.HorizonURL))
+	defer func() { finishStellarSpan(span, returnErr) }()
 	logWithContext(ctx, "get_account_balances").WithField("account_id", accountID).Info("Fetching Stellar account balances")
 	account, err := s.client.AccountDetail(horizonclient.AccountRequest{AccountID: accountID})
 	if err != nil {
@@ -289,7 +329,7 @@ func (s *StellarClient) GetAccountBalances(ctx context.Context, accountID string
 		return nil, fmt.Errorf("failed to fetch account balances: %w", err)
 	}
 
-	balances := make([]AccountBalance, 0, len(account.Balances))
+	balances = make([]AccountBalance, 0, len(account.Balances))
 	for _, b := range account.Balances {
 		code := b.Asset.Code
 		if b.Asset.Type == "native" || code == "" {

@@ -103,7 +103,7 @@ func JwtAuthMiddleware(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		// Check if token is revoked
 		if claims.ID != "" {
 			var isRevoked bool
-			found, err := utils.GetCached("revoked:"+claims.ID, &isRevoked)
+			found, err := utils.GetCachedContext(c.Request.Context(), "revoked:"+claims.ID, &isRevoked)
 			if err == nil && found && isRevoked {
 				AbortWithError(c, http.StatusUnauthorized, apperrors.CodeUnauthorized, "Token has been revoked", gin.H{"reason": "RevokedToken"})
 				return
@@ -113,7 +113,7 @@ func JwtAuthMiddleware(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		var tokenState struct {
 			PasswordChangedAt *time.Time
 		}
-		if err := db.Model(&models.User{}).Select("password_changed_at").
+		if err := db.WithContext(c.Request.Context()).Model(&models.User{}).Select("password_changed_at").
 			Where("id = ?", claims.UserID).Take(&tokenState).Error; err != nil {
 			AbortWithError(c, http.StatusUnauthorized, apperrors.CodeUnauthorized, "Invalid token", gin.H{"reason": "InvalidToken"})
 			return

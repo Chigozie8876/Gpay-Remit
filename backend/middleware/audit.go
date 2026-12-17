@@ -109,6 +109,6 @@ func AuditTrail(db *gorm.DB) gin.HandlerFunc {
 			ResponseStatus: c.Writer.Status(),
 		}
 
-		_ = db.Create(&log).Error
+		_ = db.WithContext(c.Request.Context()).Create(&log).Error
 	}
 }

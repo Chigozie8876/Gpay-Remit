@@ -610,8 +610,10 @@ paths:
                 recipient_id:
                   type: integer
                 amount:
-                  type: number
-                  minimum: 0.0000001
+                  type: integer
+                  format: int64
+                  minimum: 1
+                  description: Amount in minor units (stroops for XLM).
                 currency:
                   type: string
                 target_currency:
@@ -631,6 +633,77 @@ paths:
                 $ref: '#/components/schemas/Payment'
         '400':
           description: Validation error
+
+  /remittances/simulate:
+    post:
+      tags: [Remittances]
+      summary: Preview remittance fees, conversion, and settlement estimate
+      description: Calculates a quote only; it creates no payment and submits no Stellar transaction.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sender_id, recipient_id, amount, currency]
+              properties:
+                sender_id:
+                  type: integer
+                recipient_id:
+                  type: integer
+                amount:
+                  type: integer
+                  format: int64
+                  description: Amount in minor units (stroops for XLM).
+                  minimum: 1
+                currency:
+                  type: string
+                target_currency:
+                  type: string
+                notes:
+                  type: string
+      responses:
+        '200':
+          description: Remittance quote; no payment was created or submitted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [amount, currency, target_currency, fee_breakdown, total_cost, exchange_rate, converted_amount, estimated_settlement_time, escrow_required, escrow_status]
+                properties:
+                  amount:
+                    type: integer
+                    format: int64
+                  currency:
+                    type: string
+                  target_currency:
+                    type: string
+                  fee_breakdown:
+                    $ref: '#/components/schemas/FeeBreakdown'
+                  total_cost:
+                    type: integer
+                    format: int64
+                  exchange_rate:
+                    type: number
+                  converted_amount:
+                    type: integer
+                    format: int64
+                  estimated_settlement_time:
+                    type: string
+                    example: 5-10 minutes
+                  escrow_required:
+                    type: boolean
+                  escrow_status:
+                    type: string
+                    example: not_submitted
+                  escrow_contract_id:
+                    type: string
+        '400':
+          description: Invalid amount or currency
+        '401':
+          description: Unauthorized
 
   /remittances/create:
     post:

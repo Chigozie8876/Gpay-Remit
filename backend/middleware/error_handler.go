@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"fmt"
 	"net/http"
 	"runtime/debug"
 
@@ -8,6 +9,7 @@ import (
 	"github.com/Gpay-Remit/gpay-remit/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/getsentry/sentry-go"
 	"github.com/sirupsen/logrus"
 )
 
@@ -72,6 +74,7 @@ func ErrorHandler() gin.HandlerFunc {
 					"user_id":    userID,
 					"path":       c.Request.URL.Path,
 				}).Error("Panic recovered")
+				captureRequestError(c, fmt.Errorf("panic recovered (%T)", err), string(stack))
 
 				// Standard 500 response
 				resp := newErrorResponse(c, errors.CodeInternal, "An internal server error occurred", nil)
@@ -114,6 +117,7 @@ func ErrorHandler() gin.HandlerFunc {
 			// Log based on severity
 			if appErr.HTTPStatus >= 500 {
 				logger.Log.WithFields(logFields).Error(appErr.Message)
+				captureRequestError(c, err, "")
 			} else {
 				logger.Log.WithFields(logFields).Warn(appErr.Message)
 			}
@@ -132,4 +136,24 @@ func ErrorHandler() gin.HandlerFunc {
 			}
 		}
 	}
+}
+
+func captureRequestError(c *gin.Context, err error, stack string) {
+	hub := sentry.CurrentHub().Clone()
+	hub.WithScope(func(scope *sentry.Scope) {
+		if requestID := c.GetString("requestID"); requestID != "" {
+			scope.SetTag("request_id", requestID)
+		}
+		if route := c.FullPath(); route != "" {
+			scope.SetTag("http.route", route)
+		}
+		scope.SetTag("http.method", c.Request.Method)
+		if userID, exists := c.Get("userID"); exists {
+			scope.SetUser(sentry.User{ID: fmt.Sprint(userID)})
+		}
+		if stack != "" {
+			scope.SetExtra("panic_stack", stack)
+		}
+		hub.CaptureException(err)
+	})
 }

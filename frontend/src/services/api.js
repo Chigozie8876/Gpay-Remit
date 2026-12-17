@@ -104,6 +104,7 @@ api.interceptors.response.use(
 );
 
 export const sendRemittance = (data, config = {}) => api.post("/remittances", data, config);
+export const simulateRemittance = (data, config = {}) => api.post("/remittances/simulate", data, config);
 export const getRemittance = (id, config = {}) => api.get(`/remittances/${id}`, config);
 export const getRemittances = (page = 1, pageSize = 20, config = {}, tags = []) => {
   const params = new URLSearchParams({

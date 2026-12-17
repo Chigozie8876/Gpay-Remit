@@ -39,7 +39,7 @@ func (h *ExchangeRateHandler) GetRate(c *gin.Context) {
 		return
 	}
 
-	rate, err := h.service.GetRate(from, to)
+	rate, err := h.service.GetRateContext(c.Request.Context(), from, to)
 	if err != nil {
 		c.Error(errors.NewInternalError("Failed to retrieve exchange rate", err))
 		return

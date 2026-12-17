@@ -76,12 +76,16 @@ func TestLoadConfig_SucceedsWithValidSecretsFromEnvProvider(t *testing.T) {
 	clearJWTEnv(t)
 	t.Setenv("JWT_SECRET", "a-valid-32-plus-character-secret-value")
 	t.Setenv("JWT_REFRESH_SECRET", "another-valid-32-plus-character-secret")
+	t.Setenv("SENTRY_DSN", "https://public@example.ingest.sentry.io/1")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318")
 
 	cfg, err := LoadConfig()
 
 	require.NoError(t, err)
 	assert.Equal(t, "a-valid-32-plus-character-secret-value", cfg.JWTSecret)
 	assert.Equal(t, "another-valid-32-plus-character-secret", cfg.JWTRefreshSecret)
+	assert.Equal(t, "https://public@example.ingest.sentry.io/1", cfg.SentryDSN)
+	assert.Equal(t, "http://localhost:4318", cfg.OTLPEndpoint)
 }
 
 func TestLoadConfig_RejectsUnknownSecretsProvider(t *testing.T) {

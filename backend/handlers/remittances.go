@@ -27,6 +27,7 @@ type RemittanceHandler struct {
 	config        *config.Config
 	stellarClient utils.StellarClientInterface
 	fees          *services.FeeService
+	exchangeRates *services.ExchangeRateService
 	emailService  *services.EmailService
 }
 
@@ -41,8 +42,21 @@ func NewRemittanceHandler(db *gorm.DB, cfg *config.Config, readDB ...*gorm.DB) *
 		config:        cfg,
 		stellarClient: utils.NewStellarClient(cfg.StellarHorizonURL, cfg.NetworkPassphrase),
 		fees:          services.NewFeeService(cfg),
+		exchangeRates: services.NewExchangeRateService(cfg),
 		emailService:  services.NewEmailService(cfg.SMTPHost, cfg.SMTPPort, cfg.SMTPUser, cfg.SMTPPassword, cfg.SMTPFrom, cfg.EmailEnabled),
 	}
+}
+
+func (h *RemittanceHandler) requestDB(c *gin.Context) *gorm.DB {
+	return h.db.WithContext(c.Request.Context())
+}
+
+func (h *RemittanceHandler) requestReadDB(c *gin.Context) *gorm.DB {
+	read := h.readDB
+	if read == nil {
+		read = h.db
+	}
+	return read.WithContext(c.Request.Context())
 }
 
 // NewRemittanceHandlerWithStellarClient allows tests and alternate runtime
@@ -179,6 +193,20 @@ type SendRemittanceRequest struct {
 	TOTPCode       string   `json:"totp_code"`
 }
 
+type RemittanceSimulation struct {
+	Amount                   int64                  `json:"amount"`
+	Currency                 string                 `json:"currency"`
+	TargetCurrency           string                 `json:"target_currency"`
+	FeeBreakdown             services.FeeBreakdown `json:"fee_breakdown"`
+	TotalCost                int64                  `json:"total_cost"`
+	ExchangeRate             float64                `json:"exchange_rate"`
+	ConvertedAmount          int64                  `json:"converted_amount"`
+	EstimatedSettlementTime  string                 `json:"estimated_settlement_time"`
+	EscrowRequired           bool                   `json:"escrow_required"`
+	EscrowStatus             string                 `json:"escrow_status"`
+	EscrowContractID         string                 `json:"escrow_contract_id,omitempty"`
+}
+
 // verifyLargeTransfer2FA enforces step-up 2FA verification when a transfer
 // amount exceeds config.Requires2FAThreshold. Returns true if the request is
 // authorized to proceed, or writes a 403 error response and returns false.
@@ -188,7 +216,7 @@ func (h *RemittanceHandler) verifyLargeTransfer2FA(c *gin.Context, userID uint, 
 	}
 
 	var user models.User
-	if err := h.db.First(&user, userID).Error; err != nil {
+	if err := h.requestDB(c).First(&user, userID).Error; err != nil {
 		c.Error(errors.NewUnauthorizedError("User not found"))
 		return false
 	}
@@ -268,7 +296,7 @@ func (h *RemittanceHandler) SendRemittance(c *gin.Context) {
 		Tags:           []string{},
 	}
 
-	if err := h.db.Transaction(func(tx *gorm.DB) error {
+	if err := h.requestDB(c).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&payment).Error; err != nil {
 			return err
 		}
@@ -292,6 +320,82 @@ func (h *RemittanceHandler) SendRemittance(c *gin.Context) {
 	middleware.SetIdempotencyResponse(c, payment)
 
 	c.JSON(http.StatusCreated, payment)
+}
+
+// SimulateRemittance calculates a remittance preview without creating a
+// payment, building a Stellar transaction, or submitting an escrow operation.
+func (h *RemittanceHandler) SimulateRemittance(c *gin.Context) {
+	var req SendRemittanceRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.Error(errors.NewValidationError("Invalid request body", err.Error()))
+		return
+	}
+	if req.Amount <= 0 {
+		c.Error(errors.NewValidationError("Amount must be greater than zero", nil))
+		return
+	}
+	if req.Amount > math.MaxInt64/10000 {
+		c.Error(errors.NewValidationError("Amount exceeds the supported maximum", nil))
+		return
+	}
+	req.Currency = strings.ToUpper(strings.TrimSpace(req.Currency))
+	req.TargetCurrency = strings.ToUpper(strings.TrimSpace(req.TargetCurrency))
+	if req.Currency == "" {
+		c.Error(errors.NewValidationError("Currency is required", nil))
+		return
+	}
+	if req.TargetCurrency == "" {
+		req.TargetCurrency = req.Currency
+	}
+
+	feeBreakdown := h.fees.Calculate(req.Amount)
+	if feeBreakdown.TotalFee > math.MaxInt64-req.Amount {
+		c.Error(errors.NewValidationError("Amount and fees exceed the supported maximum", nil))
+		return
+	}
+	exchangeRate := 1.0
+	if req.Currency != req.TargetCurrency {
+		rateService := h.exchangeRates
+		if rateService == nil {
+			rateService = services.NewExchangeRateService(h.config)
+		}
+		rate, err := rateService.GetRateContext(c.Request.Context(), req.Currency, req.TargetCurrency)
+		if err != nil {
+			c.Error(errors.NewInternalError("Unable to calculate the exchange rate", err))
+			return
+		}
+		exchangeRate = rate.RateFloat
+	}
+
+	sourceScale := int64(100)
+	targetScale := int64(100)
+	if req.Currency == "XLM" {
+		sourceScale = 10_000_000
+	}
+	if req.TargetCurrency == "XLM" {
+		targetScale = 10_000_000
+	}
+	converted := math.Round(float64(req.Amount) / float64(sourceScale) * exchangeRate * float64(targetScale))
+	if math.IsInf(converted, 0) || converted >= float64(math.MaxInt64) {
+		c.Error(errors.NewValidationError("Converted amount exceeds the supported maximum", nil))
+		return
+	}
+	preview := RemittanceSimulation{
+		Amount:                  req.Amount,
+		Currency:                req.Currency,
+		TargetCurrency:          req.TargetCurrency,
+		FeeBreakdown:            feeBreakdown,
+		TotalCost:               req.Amount + feeBreakdown.TotalFee,
+		ExchangeRate:            exchangeRate,
+		ConvertedAmount:         int64(converted),
+		EstimatedSettlementTime: "5-10 minutes",
+		EscrowRequired:          true,
+		EscrowStatus:            "not_submitted",
+	}
+	if h.config != nil {
+		preview.EscrowContractID = h.config.EscrowContractID
+	}
+	c.JSON(http.StatusOK, preview)
 }
 
 func (h *RemittanceHandler) CreateRemittance(c *gin.Context) {
@@ -348,7 +452,7 @@ func (h *RemittanceHandler) CreateRemittance(c *gin.Context) {
 	var payment *models.Payment
 	var feeBreakdown services.FeeBreakdown
 	var xdr string
-	err := h.db.Transaction(func(tx *gorm.DB) error {
+	err := h.requestDB(c).Transaction(func(tx *gorm.DB) error {
 		var txErr error
 		payment, feeBreakdown, txErr = services.CreateRemittanceInTx(tx, h.fees, params)
 		if txErr != nil {
@@ -437,7 +541,7 @@ func (h *RemittanceHandler) CreateBatchRemittance(c *gin.Context) {
 
 	// Verify sender account belongs to the authenticated user.
 	var sender models.User
-	if err := h.db.First(&sender, userID).Error; err != nil {
+	if err := h.requestDB(c).First(&sender, userID).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {
 			c.Error(errors.NewUnauthorizedError("Authenticated user not found"))
 		} else {
@@ -503,7 +607,7 @@ func (h *RemittanceHandler) CreateBatchRemittance(c *gin.Context) {
 	var results []BatchPaymentResult
 	var failedIndex = -1
 
-	err := h.db.Transaction(func(tx *gorm.DB) error {
+	err := h.requestDB(c).Transaction(func(tx *gorm.DB) error {
 		// Lock sender user row on PostgreSQL to serialize concurrent batch requests.
 		var lockedSender models.User
 		lockQuery := tx
@@ -569,7 +673,7 @@ func (h *RemittanceHandler) GetRemittance(c *gin.Context) {
 	id := c.Param("id")
 	var payment models.Payment
 
-	if err := preferredReadDB(h.db, h.readDB).First(&payment, id).Error; err != nil {
+	if err := preferredReadDB(h.requestDB(c), h.requestReadDB(c)).First(&payment, id).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {
 			c.Error(errors.NewNotFoundError("Payment not found"))
 		} else {
@@ -585,7 +689,7 @@ func (h *RemittanceHandler) GetRemittance(c *gin.Context) {
 		}
 	}
 	paymentsSlice := []models.Payment{payment}
-	if err := populatePaymentTags(preferredReadDB(h.db, h.readDB), paymentsSlice, uidPtr); err != nil {
+	if err := populatePaymentTags(preferredReadDB(h.requestDB(c), h.requestReadDB(c)), paymentsSlice, uidPtr); err != nil {
 		c.Error(errors.NewInternalError("Failed to fetch payment tags", err))
 		return
 	}
@@ -663,7 +767,7 @@ func (h *RemittanceHandler) ListRemittances(c *gin.Context) {
 			return
 		}
 
-		readDB := preferredReadDB(h.db, h.readDB)
+		readDB := preferredReadDB(h.requestDB(c), h.requestReadDB(c))
 		query := applyTagAndUserFilter(readDB.Model(&models.Payment{})).Order("created_at DESC, id DESC")
 
 		// Apply cursor filtering: WHERE created_at < cursor.CreatedAt OR (created_at = cursor.CreatedAt AND id < cursor.ID)
@@ -737,7 +841,7 @@ func (h *RemittanceHandler) ListRemittances(c *gin.Context) {
 
 	// Count total records for metadata
 	var totalCount int64
-	readDB := preferredReadDB(h.db, h.readDB)
+	readDB := preferredReadDB(h.requestDB(c), h.requestReadDB(c))
 	applyTagAndUserFilter(readDB.Model(&models.Payment{})).Count(&totalCount)
 
 	// DB query with pagination - check for pagination error from MaxPage validation
@@ -779,7 +883,7 @@ func (h *RemittanceHandler) CompleteRemittance(c *gin.Context) {
 	id := c.Param("id")
 	var payment models.Payment
 
-	if err := h.db.First(&payment, id).Error; err != nil {
+	if err := h.requestDB(c).First(&payment, id).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {
 			c.Error(errors.NewNotFoundError("Payment not found"))
 		} else {
@@ -790,14 +894,14 @@ func (h *RemittanceHandler) CompleteRemittance(c *gin.Context) {
 
 	middleware.SetAuditOld(c, payment)
 	payment.Status = "completed"
-	if err := h.db.Save(&payment).Error; err != nil {
+	if err := h.requestDB(c).Save(&payment).Error; err != nil {
 		c.Error(errors.NewInternalError("Failed to update payment", err))
 		return
 	}
 
 	// Send email notification to sender
 	var sender models.User
-	if err := h.db.First(&sender, payment.SenderID).Error; err == nil {
+	if err := h.requestDB(c).First(&sender, payment.SenderID).Error; err == nil {
 		go h.emailService.SendPaymentCompletedEmail(&sender, &payment)
 	}
 
@@ -834,7 +938,7 @@ func (h *RemittanceHandler) CreateInvoice(c *gin.Context) {
 		Status:      "unpaid",
 	}
 
-	if err := h.db.Create(&invoice).Error; err != nil {
+	if err := h.requestDB(c).Create(&invoice).Error; err != nil {
 		c.Error(errors.NewInternalError("Failed to create invoice", err))
 		return
 	}
@@ -849,7 +953,7 @@ func (h *RemittanceHandler) GetInvoice(c *gin.Context) {
 	id := c.Param("id")
 	var invoice models.Invoice
 
-	if err := preferredReadDB(h.db, h.readDB).Preload("Payment").First(&invoice, id).Error; err != nil {
+	if err := preferredReadDB(h.requestDB(c), h.requestReadDB(c)).Preload("Payment").First(&invoice, id).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {
 			c.Error(errors.NewNotFoundError("Invoice not found"))
 		} else {
@@ -886,7 +990,7 @@ func (h *RemittanceHandler) ListInvoices(c *gin.Context) {
 		pageSize = 20
 	}
 
-	readDB := preferredReadDB(h.db, h.readDB)
+	readDB := preferredReadDB(h.requestDB(c), h.requestReadDB(c))
 	query := readDB.Model(&models.Invoice{}).
 		Where("issuer_id = ? OR recipient_id = ?", userID, userID)
 

@@ -19,7 +19,9 @@ import (
 	"github.com/Gpay-Remit/gpay-remit/metrics"
 	"github.com/Gpay-Remit/gpay-remit/middleware"
 	"github.com/Gpay-Remit/gpay-remit/models"
+	"github.com/Gpay-Remit/gpay-remit/observability"
 	"github.com/Gpay-Remit/gpay-remit/services"
+	"github.com/Gpay-Remit/gpay-remit/tracing"
 	"github.com/Gpay-Remit/gpay-remit/utils"
 	"github.com/Gpay-Remit/gpay-remit/workers"
 	"github.com/gin-contrib/cors"
@@ -38,6 +40,24 @@ func main() {
 	if err != nil {
 		logger.Log.WithField("error", err).Fatal("Failed to load config")
 	}
+	if err := observability.InitSentry(cfg.SentryDSN); err != nil {
+		logger.Log.WithField("error", err).Fatal("Failed to initialize Sentry")
+	}
+	defer func() {
+		if !observability.Flush() {
+			logger.Log.Warn("Sentry events did not flush before shutdown")
+		}
+	}()
+
+	shutdownTracing, err := tracing.Init(context.Background(), cfg.OTLPEndpoint, "gpay-remit")
+	if err != nil {
+		logger.Log.WithField("error", err).Fatal("Failed to initialize OpenTelemetry")
+	}
+	defer func() {
+		if err := shutdownTracing(context.Background()); err != nil {
+			logger.Log.WithField("error", err).Error("Failed to shut down OpenTelemetry")
+		}
+	}()
 
 	db, err := config.InitDB(cfg)
 	if err != nil {
@@ -61,16 +81,19 @@ func main() {
 	if err := utils.InitRedis(cfg.RedisAddr, cfg.RedisPassword, cfg.RedisDB); err != nil {
 		logger.Log.WithField("error", err).Warn("Redis unavailable — continuing without cache")
 	} else {
+		if utils.RedisClient != nil {
+			utils.RedisClient.AddHook(tracing.NewRedisHook())
+		}
 		logger.Log.WithField("addr", cfg.RedisAddr).Info("Redis connected")
 	}
 
 	router := gin.New()
-	router.Use(gin.Recovery())
+	router.Use(middleware.ErrorHandler())
 	router.Use(cors.New(cfg.CORSConfig()))
 	router.Use(middleware.PrometheusMetrics())
 	router.Use(middleware.RequestIDMiddleware())
+	router.Use(tracing.GinMiddleware())
 	router.Use(middleware.RequestLogger())
-	router.Use(middleware.ErrorHandler())
 	// Cap request bodies to bound memory use (#381). Routes that need a larger
 	// body go in routeBodyLimits, keyed by Gin route pattern, e.g.
 	// "/api/v1/uploads": middleware.UploadMaxBodyBytes.
@@ -223,6 +246,7 @@ func registerRoutes(router *gin.Engine, db, readDB *gorm.DB, cfg *config.Config)
 			remittanceHandler := handlers.NewRemittanceHandler(db, cfg, readDB)
 			searchHandler := handlers.NewSearchHandler(db, cfg, readDB)
 			protected.GET("/search/transactions", searchHandler.SearchTransactions)
+			protected.POST("/remittances/simulate", remittanceHandler.SimulateRemittance)
 			protected.POST("/remittances/create", remittanceHandler.CreateRemittance)
 			protected.POST("/remittances/batch", remittanceHandler.CreateBatchRemittance)
 			protected.POST("/remittances", remittanceHandler.SendRemittance)
@@ -358,6 +382,7 @@ func registerRoutes(router *gin.Engine, db, readDB *gorm.DB, cfg *config.Config)
 			remittanceHandler := handlers.NewRemittanceHandler(db, cfg, readDB)
 			searchHandler := handlers.NewSearchHandler(db, cfg, readDB)
 			protected.GET("/search/transactions", searchHandler.SearchTransactions)
+			protected.POST("/remittances/simulate", remittanceHandler.SimulateRemittance)
 			protected.POST("/remittances/create", remittanceHandler.CreateRemittance)
 			protected.POST("/remittances/batch", remittanceHandler.CreateBatchRemittance)
 			protected.POST("/remittances", remittanceHandler.SendRemittance)

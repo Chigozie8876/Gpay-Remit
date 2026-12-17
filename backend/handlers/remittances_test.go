@@ -11,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/Gpay-Remit/gpay-remit/config"
 	"github.com/Gpay-Remit/gpay-remit/middleware"
 	"github.com/Gpay-Remit/gpay-remit/models"
@@ -216,6 +217,37 @@ func TestCreateRemittance(t *testing.T) {
 
 		assert.Equal(t, http.StatusCreated, w.Code)
 	})
+}
+
+func TestSimulateRemittanceDoesNotCreatePayment(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := setupTestDB()
+	cfg := &config.Config{PlatformFeeBps: 100}
+	handler := &RemittanceHandler{db: db, config: cfg, fees: services.NewFeeService(cfg)}
+
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set("userID", uint(1))
+		c.Next()
+	})
+	router.POST("/remittances/simulate", handler.SimulateRemittance)
+
+	body := `{"sender_id":1,"recipient_id":2,"amount":10000,"currency":"USD","target_currency":"USD"}`
+	w := httptest.NewRecorder()
+	req, _ := http.NewRequest(http.MethodPost, "/remittances/simulate", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	var preview RemittanceSimulation
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &preview))
+	assert.Equal(t, int64(100), preview.FeeBreakdown.TotalFee)
+	assert.Equal(t, int64(10100), preview.TotalCost)
+	assert.Equal(t, 1.0, preview.ExchangeRate)
+	assert.Equal(t, "not_submitted", preview.EscrowStatus)
+	var payments int64
+	require.NoError(t, db.Model(&models.Payment{}).Count(&payments).Error)
+	assert.Zero(t, payments)
 }
 
 // Test pagination overflow fix (#198)
